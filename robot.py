@@ -84,7 +84,9 @@ def row_of(r):
     elif s: e=s; origen="cero"
     dh=round((e-s).total_seconds()/3600,2) if (s and e) else 0
     etapa=m.get("etapa") or g(r,"Estado")
-    anu="No" if g(r,"Anulado") in ("0","","No") else "Si"
+    # El campo "Anulado" de getExcel no es fiable (marcaba como anulados los paros Cerrado).
+    # Todos los paros devueltos estan en un estado real (Sin atencion..Cerrado) = validos.
+    anu="No"
     return ([g(r,"IdParo"), g(r,"IdLog"), g(r,"CodEquipo"), g(r,"NomFlota"), g(r,"NomLegal"),
             g(r,"TipoParo"), etapa, iso(s), iso(e), dh, g(r,"Mecanico"),
             g(r,"Dependencia"), g(r,"NomRazon"), g(r,"Paro"), g(r,"DsMunici"), g(r,"DsDepto"),
