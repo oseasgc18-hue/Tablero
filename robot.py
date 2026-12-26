@@ -5,10 +5,12 @@ for ln in open("/opt/tablero/.env"):
     if "=" in ln: k,v=ln.strip().split("=",1); ENV[k]=v
 U=ENV["LP_USER"]; C=ENV["LP_PASS"]
 LOGIN="https://aplicaciones.grupocassa.com/lanzador/index.php/Login"
-GETEXCEL="https://fallas.grupocassa.com/api_bitacora/api/bitacoraWeb/TodosLosParos/getExcel"
+BASE="https://fallas.grupocassa.com/api_bitacora/api/bitacoraWeb/TodosLosParos/"
+GETEXCEL=BASE+"getExcel"; GETLISTADO=BASE+"getListado"
 INICIO="2026-11-03"; HOY=datetime.date.today().isoformat()
 DB="/opt/tablero/tablero.db"
 WRITER=ENV.get("WRITER",""); TOKEN=ENV.get("TOKEN","")
+BODY={"FechaInicio":INICIO,"FechaFinal":HOY,"SinFecha":0,"Etapas":"1,2,3,5,7","SoloSinDependencia":0,"IncluirAnulados":1,"Login":U,"ModoConsulta":0,"IncluirAvisosAbiertos":0}
 def get_data():
     with sync_playwright() as p:
         b=p.chromium.launch(args=["--no-sandbox"]); ctx=b.new_context(); pg=ctx.new_page()
@@ -24,12 +26,15 @@ def get_data():
             if "fallas.grupocassa.com" in pp.url: bit=pp
         bit.goto("https://fallas.grupocassa.com/bitacora/Paros?soloParo=1",wait_until="networkidle",timeout=45000)
         bit.wait_for_timeout(5000)
-        body={"FechaInicio":INICIO,"FechaFinal":HOY,"SinFecha":0,"Etapas":"1,2,3,5,7","SoloSinDependencia":0,"IncluirAnulados":1,"Login":U,"ModoConsulta":0,"IncluirAvisosAbiertos":0}
-        r=bit.request.post(GETEXCEL,data=json.dumps(body),headers={"Content-Type":"application/json"})
-        data=json.loads(r.text()); b.close(); return data
-def g(r,k):
-    v=r.get(k)
-    return "" if v is None or str(v).strip().lower() in ("ninguno","none") else str(v).strip()
+        h={"Content-Type":"application/json"}
+        rx=bit.request.post(GETEXCEL,data=json.dumps(BODY),headers=h); dx=json.loads(rx.text())
+        rl=bit.request.post(GETLISTADO,data=json.dumps(BODY),headers=h)
+        try: dl=json.loads(rl.text())
+        except: dl=[]
+        b.close(); return dx,dl
+def g_raw(v):
+    return "" if v is None or str(v).strip().lower() in ("ninguno","none","null") else str(v).strip()
+def g(r,k): return g_raw(r.get(k))
 def dtp(s):
     s=g_raw(s)
     if not s: return None
@@ -38,8 +43,6 @@ def dtp(s):
         try: return datetime.datetime.strptime(s,f)
         except: pass
     return None
-def g_raw(v):
-    return "" if v is None or str(v).strip().lower() in ("ninguno","none") else str(v).strip()
 def iso(d): return d.strftime("%Y-%m-%dT%H:%M:%S") if d else ""
 def dur_secs(s):
     s=g_raw(s)
@@ -51,27 +54,54 @@ def dur_secs(s):
             if len(p)==2: return int(p[0]*60+p[1])
         return int(float(s.replace(",","."))*3600)
     except: return 0
+def horas(s):
+    s=g_raw(s)
+    if not s: return 0.0
+    try: return float(s.replace(",","."))
+    except: return 0.0
+dx,dl=get_data()
+# mapa getListado por IdParo: inicio real, etapa(nombre), inicio de etapa actual, tiempo estandar
+LM={}
+for r in (dl if isinstance(dl,list) else []):
+    idp=g(r,"IdParo")
+    if not idp: continue
+    fi=g(r,"FechaInicio"); hi=g(r,"HoraInicio")
+    ini=(fi+" "+hi) if fi and hi else fi
+    LM[idp]={"ini":dtp(ini),"etapa":g(r,"NomEstado"),"fetapa":dtp(g(r,"FechaInicioEtapa")),"std":horas(r.get("TiempoEstandarOk"))}
 def row_of(r):
-    s=dtp(r.get("FechaInicio")); e=dtp(r.get("FechaFin"))
-    if s and (not e or e<=s):
-        sec=dur_secs(r.get("Duracion"))
-        if sec>0: e=s+datetime.timedelta(seconds=sec)
+    idp=g(r,"IdParo"); m=LM.get(idp,{})
+    # INICIO: preferir hora real de getListado
+    s=m.get("ini") or dtp(r.get("FechaInicio"))
+    # FIN: real -> duracion -> inicio de etapa de cierre -> tiempo estandar
+    e=None; origen=""
+    ef=dtp(r.get("FechaFin"))
+    sec=dur_secs(r.get("Duracion"))
+    fet=m.get("fetapa"); std=m.get("std",0)
+    if s and ef and ef>s: e=ef; origen="real"
+    elif s and sec>0: e=s+datetime.timedelta(seconds=sec); origen="dur"
+    elif s and fet and (fet-s).total_seconds()>60: e=fet; origen="etapa"
+    elif s and std>0: e=s+datetime.timedelta(hours=std); origen="std"
+    elif s: e=s; origen="cero"
+    dh=round((e-s).total_seconds()/3600,2) if (s and e) else 0
+    etapa=m.get("etapa") or g(r,"Estado")
     anu="No" if g(r,"Anulado") in ("0","","No") else "Si"
-    return [g(r,"IdParo"), g(r,"IdLog"), g(r,"CodEquipo"), g(r,"NomFlota"), g(r,"NomLegal"),
-            g(r,"TipoParo"), g(r,"Estado"), iso(s), iso(e), g(r,"Duracion"), g(r,"Mecanico"),
+    return ([g(r,"IdParo"), g(r,"IdLog"), g(r,"CodEquipo"), g(r,"NomFlota"), g(r,"NomLegal"),
+            g(r,"TipoParo"), etapa, iso(s), iso(e), dh, g(r,"Mecanico"),
             g(r,"Dependencia"), g(r,"NomRazon"), g(r,"Paro"), g(r,"DsMunici"), g(r,"DsDepto"),
-            g(r,"NomRegion"), g(r,"NombreEquipo"), g(r,"TallerMovil"), anu]
-data=get_data()
-print("N:",len(data))
-rows=[row_of(r) for r in data if g(r,"IdParo")]
-cf=sum(1 for x in rows if x[8] and x[8]!=x[7])
-con_dur=sum(1 for r in data if dur_secs(r.get("Duracion"))>0)
-dias=sorted(set(x[7][:10] for x in rows if x[8] and x[8]!=x[7]))
-print("FILAS:",len(rows),"CON DURACION REAL:",cf,"(campo Duracion>0:",con_dur,")")
-print("DIAS CON PAROS:",len(dias),"->",dias[:6],"...",dias[-3:] if len(dias)>6 else "")
+            g(r,"NomRegion"), g(r,"NombreEquipo"), g(r,"TallerMovil"), anu], origen)
+pares=[row_of(r) for r in dx if g(r,"IdParo")]
+rows=[p[0] for p in pares]
+rows.sort(key=lambda x: x[7] or "")   # ordenado por fecha de inicio
+# diagnostico
+from collections import Counter
+orig=Counter(p[1] for p in pares)
+cf=sum(1 for x in rows if x[9]>0)
+dias=sorted(set(x[7][:10] for x in rows if x[7]))
+print("N getExcel:",len(dx),"N getListado:",len(dl) if isinstance(dl,list) else "?")
+print("FILAS:",len(rows),"CON DURACION>0:",cf)
+print("ORIGEN FIN:",dict(orig))
+print("DIAS CON PAROS:",len(dias),"->",dias[:4],"...",dias[-3:] if len(dias)>6 else "")
 print("MAS RECIENTE:",max((x[7] for x in rows if x[7]),default=""))
-ej=[x for x in rows if x[8] and x[8]!=x[7] and x[13] in ("CORRECTIVO","PREVENTIVO")][:1]
-print("EJEMPLO MECANICO:",ej[0] if ej else "NINGUNO")
 con=sqlite3.connect(DB); cur=con.cursor()
 cur.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT)")
 cur.execute("INSERT OR REPLACE INTO meta VALUES('n',?)",(str(len(rows)),)); con.commit(); con.close()
